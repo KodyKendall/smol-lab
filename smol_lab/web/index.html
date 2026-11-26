@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>smol-lab</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔬</text></svg>">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/chat"><span class="logo">🔬</span> smol-lab</a>
+    <nav id="nav">
+      <a href="#/chat" data-route="chat">Chat</a>
+      <a href="#/next" data-route="next">Next token</a>
+      <a href="#/compare" data-route="compare">Base vs chat</a>
+      <a href="#/tokenizer" data-route="tokenizer">Tokenizer</a>
+      <a href="#/runs" data-route="runs">Runs</a>
+      <a href="#/about" data-route="about">How it works</a>
+    </nav>
+    <span id="status" class="status" title="Server status"></span>
+  </header>
+  <main id="view"></main>
+  <div id="pop" class="pop" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
