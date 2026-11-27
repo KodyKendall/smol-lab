@@ -109,6 +109,44 @@ async def next_token(request: Request):
     return await st.worker.call(work)
 
 
+@router.post("/score")
+async def score(request: Request):
+    """How surprised is the model by this exact text? Per-token log-probabilities
+    (teacher forcing), plus the loss and perplexity pretraining is all about."""
+    import math
+    body = await request.json()
+    try:
+        st, spec, engine = await _engine(request, body.get("model", "smollm3-base"))
+    except RequestError as e:
+        return error(400, str(e), param=e.param)
+    text = body.get("text", "")
+    max_tokens = 2048
+
+    def work():
+        ids = engine.encode(text)
+        if len(ids) < 2:
+            raise RequestError("'text' must be at least 2 tokens", "text")
+        if len(ids) > max_tokens:
+            raise RequestError(f"'text' is {len(ids)} tokens; the limit is {max_tokens}", "text")
+        s = engine.score(ids)
+        texts = engine.token_texts(ids)
+        toks = [{"id": ids[0], "text": texts[0], "logprob": None, "prob": None, "rank": None,
+                 "best": None}]
+        for i, (lp, best, rank) in enumerate(zip(s["logprobs"], s["best"], s["rank"]), start=1):
+            toks.append({"id": ids[i], "text": texts[i], "logprob": lp, "prob": math.exp(lp),
+                         "rank": rank, "best": engine.decode([best])})
+        lps = s["logprobs"]
+        loss = -sum(lps) / len(lps)
+        return {"model": spec.id, "count": len(ids), "tokens": toks,
+                "loss_nats": loss, "bits_per_token": loss / math.log(2),
+                "perplexity": math.exp(loss), "total_logprob": sum(lps),
+                "top1_accuracy": sum(1 for r in s["rank"] if r == 0) / len(lps)}
+    try:
+        return await st.worker.call(work)
+    except RequestError as e:
+        return error(400, str(e), param=e.param)
+
+
 @router.get("/runs")
 async def runs(request: Request, limit: int = 50, offset: int = 0):
     return {"runs": request.app.state.store.list(min(limit, 500), offset)}

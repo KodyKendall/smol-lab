@@ -54,6 +54,10 @@ class FakeEngine:
                                "prefill_ms": 1.0, "prefill_tps": 1000.0, "decode_tps": 100.0,
                                "engine_ms": 2.0, "peak_memory_gb": 0.0}
 
+    def score(self, ids):
+        n = len(ids) - 1
+        return {"logprobs": [-1.0] * n, "best": ids[1:], "rank": [0] * n}
+
     def next_token(self, prompt_ids, *, top_k=20, temperature=1.0, sample=False):
         top = [{"id": ord("a"), "text": "a", "logprob": -0.5, "prob": 0.6, "prob_t": 0.6}]
         out = {"top": top, "entropy_bits": 1.0, "top_mass": 0.6, "top_mass_t": 0.6}

@@ -117,3 +117,6 @@ def test_lab_endpoints(client):
     n = client.post("/api/next_token", json={"text": "x", "sample": True}).json()
     assert n["top"][0]["text"] == "a" and n["sampled"]["text"] == "a"
     assert client.get("/").status_code == 200
+    sc = client.post("/api/score", json={"text": "abc"}).json()
+    assert sc["count"] == 3 and abs(sc["loss_nats"] - 1.0) < 1e-9 and sc["tokens"][0]["logprob"] is None
+    assert client.post("/api/score", json={"text": "a"}).status_code == 400

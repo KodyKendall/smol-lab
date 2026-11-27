@@ -135,6 +135,19 @@ class MLXEngine:
     def reset_cache(self):
         self._record_cache([], ok=False)
 
+    def score(self, ids: list[int]) -> dict:
+        """Teacher forcing: the log-probability the model assigns to each actual
+        next token of `ids`. This is exactly the quantity pretraining optimizes:
+        the training loss is the average of -log p(actual next token)."""
+        import mlx.core as mx
+        logits = self.model(mx.array(ids)[None])[0, :-1, :].astype(mx.float32)
+        lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        target = mx.array(ids[1:])
+        tok_lp = mx.take_along_axis(lp, target[:, None], axis=-1)[:, 0]
+        best = mx.argmax(lp, axis=-1)
+        rank = (lp > tok_lp[:, None]).sum(axis=-1)      # 0 = model's top guess
+        return {"logprobs": tok_lp.tolist(), "best": best.tolist(), "rank": rank.tolist()}
+
     def next_token(self, prompt_ids: list[int], *, top_k: int = 20, temperature: float = 1.0,
                    sample: bool = False) -> dict:
         """The full next-token distribution, exactly: raw probabilities and the

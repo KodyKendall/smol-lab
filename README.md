@@ -42,6 +42,29 @@ uv run smol-lab --host 0.0.0.0 --port 8765       # reachable from Docker / other
 
 ![Inspector: every token with its probability and alternatives](docs/images/inspector.png)
 
+## Learn with the Claude Code tutor
+
+The repo ships a [Claude Code](https://claude.com/claude-code) skill, `.claude/skills/smol-lab-tutor`, that turns
+Claude into a hands-on tutor for how LLMs are trained and how they work. It starts the server, runs live
+experiments against SmolLM3, explains the real numbers, and keeps track of your progress across sessions in
+`~/.smol-lab/learning-progress.md`. Lessons follow a model's life:
+
+tokens → pretraining (loss & perplexity, measured) → sampling → base vs post-trained → chat templates →
+context window & KV cache → reasoning → tool calling → preference optimization (DPO/APO by hand) →
+checkpoints and LoRA fine-tuning.
+
+Open Claude Code in this repo and ask something like *"teach me how pretraining works"* or *"next lesson"*.
+To use it from any directory: `ln -s "$PWD/.claude/skills/smol-lab-tutor" ~/.claude/skills/smol-lab-tutor`.
+
+The skill's scripts also work on their own:
+
+```bash
+bash .claude/skills/smol-lab-tutor/scripts/ensure_server.sh          # start or find the server
+python3 .claude/skills/smol-lab-tutor/scripts/lab.py score "The capital of France is Paris."
+python3 .claude/skills/smol-lab-tutor/scripts/lab.py next "Once upon a time" --temp 2 --sample
+python3 .claude/skills/smol-lab-tutor/scripts/lab.py compare "What is the capital of Utah?"
+```
+
 ## Use it from any OpenAI client
 
 Base URL `http://127.0.0.1:8765/v1`, any API key.
@@ -97,6 +120,7 @@ endpoints:
 | `POST /api/render` | The exact prompt, tokens and context breakdown for a request, without generating |
 | `POST /api/next_token` | Top-k next-token distribution at any temperature; optionally sample one |
 | `POST /api/tokenize` | Tokens with ids and raw bytes |
+| `POST /api/score` | How surprised the model is by exact text: per-token log-probabilities, loss, perplexity (≤ 2,048 tokens) |
 | `GET /api/runs`, `GET /api/runs/{id}`, `DELETE /api/runs` | The run log |
 | `GET /api/tools`, `POST /api/tools/call` | Demo tools: `wikipedia_search` (live), `calculator`, `get_weather` (fake data) |
 

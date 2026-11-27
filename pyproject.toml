@@ -1,6 +1,6 @@
 [project]
 name = "smol-lab"
-version = "0.1.0"
+version = "0.2.0"
 description = "An open lab for seeing how LLMs work: an OpenAI-compatible SmolLM3 server with a built-in inspector for tokens, chat templates, context windows, logprobs, and tool calls."
 readme = "README.md"
 license = "MIT"
