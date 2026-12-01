@@ -333,7 +333,7 @@ function viewChat(view) {
     if (S.context_limit > max) { S.context_limit = max; $("#s-ctx").value = ctxToSlider(max); $("#v-ctx").textContent = fmt.n(max); }
     $("#ctx-hint").textContent = `${spec().family_name || "This model"} supports ${fmt.n(max)}. Shrink it to watch old messages get dropped.`;
     $("#model-desc").textContent = spec().description || "";
-    $("#s-think").disabled = !spec().chat_template;
+    $("#s-think").disabled = !spec().chat_template || spec().family.startsWith("nanochat");
     $("#hintline").textContent = spec().chat_template ? "" :
       "Base model: it has no chat training, so watch it continue the transcript instead of answering.";
   };

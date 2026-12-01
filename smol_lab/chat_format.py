@@ -35,11 +35,17 @@ class Dialect:
 SMOL = Dialect("smollm3", re.escape(IM_START), "<tool_call>", "</tool_call>", "### Tools", False)
 NEMOTRON = Dialect("nemotron", r"<SPECIAL_1[01]>", "<TOOLCALL>", "</TOOLCALL>",
                    "You can use the following tools", True)
-DIALECTS = {"smollm3": SMOL, "nemotron": NEMOTRON}
+# Your own nanochat runs: <|bos|><|user_start|>…<|user_end|><|assistant_start|>…<|assistant_end|>.
+# No system turn (a system prompt is glued onto the first user message) and no JSON tool calls.
+NANOCHAT = Dialect("nanochat", r"<\|(?:user|assistant)_start\|>", "<tool_call>", "</tool_call>", "\x00", False)
+DIALECTS = {"smollm3": SMOL, "nemotron": NEMOTRON, "nanochat": NANOCHAT}
 
 
 def dialect_of(spec) -> Dialect:
-    return DIALECTS.get(getattr(spec, "family", "smollm3"), SMOL)
+    family = getattr(spec, "family", "smollm3")
+    if family.startswith("nanochat"):
+        return NANOCHAT
+    return DIALECTS.get(family, SMOL)
 
 
 # --------------------------------------------------------------------------- input side
@@ -78,6 +84,8 @@ def to_template_messages(messages: list[dict], dialect: Dialect = SMOL) -> list[
     """
     if dialect is NEMOTRON:
         return _nemotron_messages(messages)
+    if dialect is NANOCHAT:
+        return _nanochat_messages(messages)
     systems, out, names = [], [], {}
     for m in messages:
         role = m.get("role")
@@ -106,6 +114,45 @@ def to_template_messages(messages: list[dict], dialect: Dialect = SMOL) -> list[
     if systems:
         out.insert(0, {"role": "system", "content": "\n\n".join(systems)})
     return out
+
+
+def _nanochat_messages(messages: list[dict]) -> list[dict]:
+    """nanochat's format needs strictly alternating user/assistant turns: system
+    messages go first (the template glues them onto the first user turn) and
+    consecutive same-role messages are merged."""
+    systems, out = [], []
+    for m in messages:
+        role = m.get("role")
+        text = content_text(m.get("content"))
+        if role in ("system", "developer"):
+            systems.append(text)
+            continue
+        role = "assistant" if role == "assistant" else "user"
+        if out and out[-1]["role"] == role:
+            out[-1]["content"] += "\n\n" + text
+        else:
+            out.append({"role": role, "content": text})
+    if systems:
+        out.insert(0, {"role": "system", "content": "\n\n".join(systems)})
+    return out
+
+
+def _nanochat_segments(engine, tmsgs, text) -> list[dict]:
+    bos = "<|bos|>" if text.startswith("<|bos|>") else ""
+    blocks = _blocks(text[len(bos):], NANOCHAT)
+    has_sys = bool(tmsgs) and tmsgs[0]["role"] == "system"
+    body = tmsgs[1:] if has_sys else tmsgs
+    if len(blocks) != len(body) + 1:
+        return [{"kind": "other", "text": b, "label": "block"} for b in [bos] + blocks if b]
+    segs = [{"kind": "bos", "text": bos, "label": "Beginning-of-sequence token (every training document started with it)"}] if bos else []
+    for i, (m, b) in enumerate(zip(body, blocks[:-1])):
+        label = m["role"].capitalize()
+        if i == 0 and has_sys:
+            label += " (with the system prompt glued on: nanochat has no system turn)"
+        segs.append({"kind": m["role"], "text": b, "message_index": i + (1 if has_sys else 0), "label": label})
+    segs.append({"kind": "generation_prompt", "text": blocks[-1],
+                 "label": "Generation prompt: tells the model it's the assistant's turn"})
+    return segs
 
 
 def _nemotron_messages(messages: list[dict]) -> list[dict]:
@@ -168,6 +215,8 @@ def _blocks(text: str, dialect: Dialect) -> list[str]:
 def template_segments(engine, tmsgs, text, tools, enable_thinking) -> list[dict]:
     """Split the rendered prompt into labelled blocks for the context-window view."""
     dialect = getattr(engine, "dialect", SMOL)
+    if dialect is NANOCHAT:
+        return _nanochat_segments(engine, tmsgs, text)
     blocks = _blocks(text, dialect)
     has_sys = bool(tmsgs) and tmsgs[0]["role"] == "system"
     body = tmsgs[1:] if has_sys else tmsgs

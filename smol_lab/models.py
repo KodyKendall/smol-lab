@@ -172,7 +172,7 @@ def _nanochat_specs(root: str = NANOCHAT_DIR) -> list[ModelSpec]:
     import re
     runs: dict[str, list] = {}
     for path in glob.glob(os.path.join(root, "nanochat-*-step*")):
-        m = re.fullmatch(r"(nanochat-.+)-step(\d+)", os.path.basename(path))
+        m = re.fullmatch(r"(nanochat-.+?)(-sft|-rl)?-step(\d+)", os.path.basename(path))
         if not m or not os.path.exists(os.path.join(path, "config.json")):
             continue
         try:
@@ -182,12 +182,33 @@ def _nanochat_specs(root: str = NANOCHAT_DIR) -> list[ModelSpec]:
             continue
         if cfg.get("model_type") != "nanochat":
             continue
-        runs.setdefault(m.group(1), []).append((int(m.group(2)), path, cfg))
-    specs = []
-    for run, ckpts in sorted(runs.items()):
-        ckpts.sort()
-        last = ckpts[-1][0]
+        runs.setdefault(m.group(1), []).append(((m.group(2) or "")[1:], int(m.group(3)), path, cfg))
+    specs, specs_post = [], []
+    for run, all_ckpts in sorted(runs.items()):
         FAMILY_NAMES[run] = f"{run} (yours)"
+        for phase in ("sft", "rl"):
+            done = sorted(c for c in all_ckpts if c[0] == phase)
+            for (_, step, path, cfg) in done:
+                final = step == done[-1][1]
+                name = {"sft": "SFT", "rl": "RL"}[phase]
+                specs_post.append(ModelSpec(
+                    id=f"{run}-{phase}" if final else f"{run}-{phase}-step{step}",
+                    repo=path,
+                    stage=f"{2 if phase == 'sft' else 3} · {name}",
+                    label=f"{name} (supervised fine-tuning, step {step:,})" if phase == "sft" else f"RL (step {step:,})",
+                    description=(f"Your nanochat model after {'supervised fine-tuning' if phase == 'sft' else 'RL'} "
+                                 f"(step {step:,}): the pretrained base trained further on conversations in nanochat's "
+                                 "chat format (<|user_start|>…<|user_end|><|assistant_start|>…<|assistant_end|>). "
+                                 "No reasoning mode; tools are not wired up (its python tool needs nanochat's engine)."),
+                    chat_template=True,
+                    defaults={"temperature": 0.6, "top_p": 0.95},
+                    family=run,
+                    bos="<|bos|>",
+                ))
+        ckpts = sorted((c[1], c[2], c[3]) for c in all_ckpts if c[0] == "")
+        if not ckpts:
+            continue
+        last = ckpts[-1][0]
         for n, (step, path, cfg) in enumerate(ckpts):
             info = cfg.get("nanochat") or {}
             toks, bpb = info.get("tokens_seen"), info.get("val_bpb")
@@ -219,6 +240,7 @@ def _nanochat_specs(root: str = NANOCHAT_DIR) -> list[ModelSpec]:
                 family=run,
                 bos="<|bos|>",
             ))
+        specs += [p for p in specs_post if p.family == run]
     return specs
 
 

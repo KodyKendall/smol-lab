@@ -28,6 +28,18 @@ import torch
 
 SPECIAL_TOKENS = ["<|bos|>", "<|user_start|>", "<|user_end|>", "<|assistant_start|>", "<|assistant_end|>",
                   "<|python_start|>", "<|python_end|>", "<|output_start|>", "<|output_end|>"]
+# nanochat's chat format (tokenizer.render_conversation): <|bos|>, then user turns in
+# <|user_start|>..<|user_end|> and assistant turns in <|assistant_start|>..<|assistant_end|>.
+# A system message has no slot of its own: it is prepended to the first user message.
+CHAT_TEMPLATE = (
+    "{{ '<|bos|>' }}{% set ns = namespace(sys='') %}"
+    "{% for m in messages %}"
+    "{% if m['role'] == 'system' %}{% set ns.sys = ns.sys + m['content'] + '\\n\\n' %}"
+    "{% elif m['role'] == 'assistant' %}{{ '<|assistant_start|>' + m['content'] + '<|assistant_end|>' }}"
+    "{% else %}{{ '<|user_start|>' + ns.sys + m['content'] + '<|user_end|>' }}{% set ns.sys = '' %}"
+    "{% endif %}{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|assistant_start|>' }}{% endif %}"
+)
 REFERENCE_TEXTS = [
     "The capital of France is Paris. The capital of Germany is",
     "def fibonacci(n):\n    if n < 2:\n        return n\n    return",
@@ -193,6 +205,9 @@ def main():
     a = p.parse_args()
     ckpt = os.path.expanduser(a.checkpoint_dir)
     tag = os.path.basename(ckpt.rstrip("/"))
+    # base_checkpoints/<tag> -> pretrained; chatsft_checkpoints/<tag> -> SFT (chat format)
+    phase = {"chatsft_checkpoints": "sft", "chatrl_checkpoints": "rl"}.get(
+        os.path.basename(os.path.dirname(ckpt.rstrip("/"))), "base")
     out_root = os.path.expanduser(a.out)
     with open(os.path.expanduser(a.tokenizer), "rb") as f:
         enc = pickle.load(f)
@@ -210,7 +225,8 @@ def main():
         with open(os.path.join(ckpt, f"meta_{step:06d}.json")) as f:
             meta = json.load(f)
         mc = meta["model_config"]
-        dest = os.path.join(out_root, f"{a.name or 'nanochat-' + tag}-step{step:06d}")
+        prefix = a.name or f"nanochat-{tag}" + ("" if phase == "base" else f"-{phase}")
+        dest = os.path.join(out_root, f"{prefix}-step{step:06d}")
         os.makedirs(dest, exist_ok=True)
         print(f"[convert] step {step} -> {dest}", flush=True)
         sd = torch.load(os.path.join(ckpt, f"model_{step:06d}.pt"), map_location="cpu", weights_only=True)
@@ -223,11 +239,13 @@ def main():
             "num_hidden_layers": mc["n_layer"], "num_attention_heads": mc["n_head"],
             "num_key_value_heads": mc["n_kv_head"], "hidden_size": mc["n_embd"], "head_dim": head_dim,
             "intermediate_size": 4 * mc["n_embd"], "max_position_embeddings": mc["sequence_len"],
-            "tie_word_embeddings": False, "bos_token_id": bos, "eos_token_id": bos,
+            "tie_word_embeddings": False, "bos_token_id": bos,
+            # a chat model ends its turn with <|assistant_end|>; a base model "ends" by starting a new document
+            "eos_token_id": bos if phase == "base" else [enc.encode_single_token("<|assistant_end|>"), bos],
             "rope_theta": 100000.0,
-            "nanochat": {"checkpoint": os.path.join(ckpt, f"model_{step:06d}.pt"), "step": step,
+            "nanochat": {"phase": phase, "checkpoint": os.path.join(ckpt, f"model_{step:06d}.pt"), "step": step,
                          "val_bpb": meta.get("val_bpb"), "total_batch_size": meta.get("total_batch_size"),
-                         "tokens_seen": step * meta["total_batch_size"] if meta.get("total_batch_size") else None,
+                         "tokens_seen": step * meta["total_batch_size"] if meta.get("total_batch_size") and phase == "base" else None,
                          "train_config": meta.get("user_config")},
         }
         save_safetensors(os.path.join(dest, "model.safetensors"), w)
@@ -236,7 +254,7 @@ def main():
         with open(os.path.join(dest, "tokenizer.json"), "w") as f:
             json.dump(tok_json, f, ensure_ascii=False)
         with open(os.path.join(dest, "tokenizer_config.json"), "w") as f:
-            json.dump(tok_config, f, indent=2)
+            json.dump({**tok_config, "chat_template": CHAT_TEMPLATE} if phase != "base" else tok_config, f, indent=2)
         if not a.no_reference:
             with open(os.path.join(dest, "reference.json"), "w") as f:
                 json.dump(reference_logits(ckpt, step, enc), f)

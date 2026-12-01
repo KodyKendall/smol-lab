@@ -125,6 +125,13 @@ def prepare_chat(engine, spec, body: dict) -> Prepared:
         warnings.append("The base model was never trained on tool calling; tools were ignored.")
         tools = None
     dialect = cf.dialect_of(spec)
+    if dialect is cf.NANOCHAT and spec.chat_template:
+        if tools:
+            warnings.append("This nanochat model has no JSON tool calling; tools were ignored.")
+            tools = None
+        if think:
+            warnings.append("This nanochat model has no reasoning mode; enable_thinking was ignored.")
+            think = False
     prefill = cf.forced_prefill(tool_choice, tools, dialect) if spec.chat_template else ""
 
     tmsgs = cf.to_template_messages(messages, dialect if spec.chat_template else cf.SMOL)
