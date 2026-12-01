@@ -78,7 +78,12 @@ def test_matches_pytorch(ref_path):
         lp = lg - mx.logsumexp(lg, axis=-1, keepdims=True)
         nll = -mx.take_along_axis(lp[:-1], mx.array(ids[1:])[:, None], axis=-1)[:, 0].mean().item()
         assert abs(nll - r["loss"]) < 0.03                      # bf16 here vs fp32 reference
-        assert mx.argmax(lp, axis=-1).tolist() == [t[0] for t in r["top_ids"]]
+        # Same top-1 wherever the reference isn't a near-tie (an untrained step-0 model is
+        # almost uniform, so bf16 rounding can reorder its top tokens).
+        got = mx.argmax(lp, axis=-1).tolist()
+        for g, ids5, lps in zip(got, r["top_ids"], r["top_lp"]):
+            if lps[0] - lps[1] > 0.05:
+                assert g == ids5[0]
         cache = make_prompt_cache(model)                        # token-by-token with the KV cache
         model(mx.array(ids[:3])[None], cache=cache)
         step = mx.stack([model(mx.array([[t]]), cache=cache)[0, -1] for t in ids[3:]])

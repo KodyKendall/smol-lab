@@ -197,13 +197,20 @@ def _nanochat_specs(root: str = NANOCHAT_DIR) -> list[ModelSpec]:
                 facts.append(f"{toks / 1e9:.2f}B tokens seen" if toks >= 1e9 else f"{toks / 1e6:.0f}M tokens seen")
             if bpb:
                 facts.append(f"val bpb {bpb:.3f}")
+            if step == 0:
+                stage, label = "0 · random init", "Random init (step 0, no training)"
+                where = "before any training (step 0: nanochat's own random initialization, seeded)"
+            else:
+                stage = f"1 · pretraining {pct}%"
+                label = f"Pretraining {pct}% (step {step:,})" if step != last else f"Pretrained, final (step {step:,})"
+                where = f"checkpoint at {pct}% of pretraining"
             specs.append(ModelSpec(
                 id=run if step == last else f"{run}-step{step}",
                 repo=path,
-                stage=f"1 · pretraining {pct}%",
-                label=f"Pretraining {pct}% (step {step:,})" if step != last else f"Pretrained, final (step {step:,})",
+                stage=stage,
+                label=label,
                 description=(f"Your nanochat model ({cfg.get('n_layer')} layers, {cfg.get('n_embd')} wide), "
-                             f"checkpoint at {pct}% of pretraining: " + ", ".join(facts) + ". Trained from "
+                             f"{where}: " + ", ".join(facts) + ". Trained from "
                              "scratch with github.com/karpathy/nanochat on the DGX Spark. A base model: it "
                              "continues text, so chat requests use a plain 'User:/Assistant:' transcript. Every "
                              "prompt starts with <|bos|>, as every training document did."),
