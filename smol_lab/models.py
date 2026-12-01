@@ -191,15 +191,24 @@ def _nanochat_specs(root: str = NANOCHAT_DIR) -> list[ModelSpec]:
             for (_, step, path, cfg) in done:
                 final = step == done[-1][1]
                 name = {"sft": "SFT", "rl": "RL"}[phase]
+                if phase == "sft":
+                    label = f"SFT (supervised fine-tuning, step {step:,})"
+                    desc = (f"Your nanochat model after supervised fine-tuning (step {step:,}): the pretrained "
+                            "base trained further on conversations in nanochat's chat format "
+                            "(<|user_start|>…<|user_end|><|assistant_start|>…<|assistant_end|>). ")
+                else:
+                    label = f"RL (math reinforcement learning, step {step:,})"
+                    desc = (f"Your nanochat model after reinforcement learning (step {step:,}): the SFT model "
+                            "trained on GSM8K grade-school math with nanochat's simplified GRPO (close to "
+                            "REINFORCE). It samples answers, and the ones with the right final number are "
+                            "rewarded. Expect better arithmetic word problems, and possibly worse everything else. ")
+                desc += "No reasoning mode; tools are not wired up (its python calculator needs nanochat's engine)."
                 specs_post.append(ModelSpec(
                     id=f"{run}-{phase}" if final else f"{run}-{phase}-step{step}",
                     repo=path,
                     stage=f"{2 if phase == 'sft' else 3} · {name}",
-                    label=f"{name} (supervised fine-tuning, step {step:,})" if phase == "sft" else f"RL (step {step:,})",
-                    description=(f"Your nanochat model after {'supervised fine-tuning' if phase == 'sft' else 'RL'} "
-                                 f"(step {step:,}): the pretrained base trained further on conversations in nanochat's "
-                                 "chat format (<|user_start|>…<|user_end|><|assistant_start|>…<|assistant_end|>). "
-                                 "No reasoning mode; tools are not wired up (its python tool needs nanochat's engine)."),
+                    label=label,
+                    description=desc,
                     chat_template=True,
                     defaults={"temperature": 0.6, "top_p": 0.95},
                     family=run,
