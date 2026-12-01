@@ -11,6 +11,25 @@ and after post-training on the same prompt.
 
 ![Chat with a live context-window bar](docs/images/chat.png)
 
+## Two model families
+
+| Family | Models | Architecture |
+|---|---|---|
+| **SmolLM3-3B** (Hugging Face) | random init, base, mid-trained, SFT, APO, final | 36 transformer layers (attention + MLP) |
+| **Nemotron Nano 9B v2** (NVIDIA) | `nemotron-base`, `nemotron`, `nemotron-think` | 56 hybrid layers: 27 Mamba-2, 4 attention, 25 MLP |
+
+Nemotron has no 8-bit MLX build on the Hub; convert it once (~18 GB download each, 9.4 GB result):
+
+```bash
+uvx --from mlx-lm mlx_lm.convert --hf-path nvidia/NVIDIA-Nemotron-Nano-9B-v2 -q --q-bits 8 --mlx-path ~/models/NVIDIA-Nemotron-Nano-9B-v2-8bit
+uvx --from mlx-lm mlx_lm.convert --hf-path nvidia/NVIDIA-Nemotron-Nano-9B-v2-Base -q --q-bits 8 --mlx-path ~/models/NVIDIA-Nemotron-Nano-9B-v2-Base-8bit
+```
+
+(`SMOL_LAB_NEMOTRON_DIR` points elsewhere.) Loaded models stay in memory until the next one would exceed
+`SMOL_LAB_MAX_GB` (default 22); then the least recently used is unloaded. Mamba layers keep a running state
+that can't be rewound, so for Nemotron the server snapshots the cache just before each reply; the next chat
+turn restores it instead of re-reading the conversation.
+
 ## Quick start
 
 Requirements: an Apple Silicon Mac, [uv](https://docs.astral.sh/uv/), and ~7 GB of disk for the two models.
@@ -36,8 +55,10 @@ uv run smol-lab --host 0.0.0.0 --port 8765       # reachable from Docker / other
 | **Chat** | Talk to the model while a live bar shows how your context window is spent: system prompt, tool definitions, each message, the generation prompt, and the space reserved for the reply. Shrink the window and watch old messages get dropped. Turn on tools and watch the full loop: the model writes a tool call, the client runs it, the result goes back in. |
 | **Inspector** (click *Inspect →* on any reply) | The exact string the model saw (special tokens highlighted) and the same thing as tokens. Every generated token colored by its probability; click one to see the alternatives the model considered. Timing (time to first token, prompt processing vs generation speed), prefix-cache hits, KV-cache size, peak memory, and the raw request. |
 | **Next token** | The one thing an LLM does: a probability for each of 128,256 possible next tokens. Click to append, sample, or go greedy. Drag temperature and watch the distribution sharpen or flatten (computed exactly over the whole vocabulary). |
-| **Base vs chat** | The same prompt to the pretrained model (raw text in, it just continues) and the post-trained model (chat template in, it answers). |
-| **Tokenizer** | How text becomes ids: byte-level BPE, why emoji take several tokens, how code and other languages tokenize. |
+| **Training stages** | The same prompt to the model at different points in its life: random init → pretrained → mid-trained → SFT → APO → released. Models without a chat template get raw text and continue it; the rest get a chat message. |
+| **Tokenizer** | How text becomes ids, for each model family side by side. *Step by step* replays byte-level BPE on your text: special tokens, the pre-tokenizer regex, then every merge in rank order, checked against the real tokenizer. *Vocabulary* maps ids ↔ tokens, with raw bytes and merge ranks. |
+| **Embeddings** | The real rows of the embedding matrix: each token's vector as a strip of colors, nearest neighbors over the whole vocabulary, vector arithmetic (king − man + woman), and a 2D PCA map of any word list with exact cosine similarities. |
+| **Inside the model** | One forward pass, layer by layer: the pipeline with real shapes, the *logit lens* (what the model would predict after each layer, and when the final answer appears), attention heatmaps for every head of every attention layer, and the logit lens at every position. |
 | **Runs** | Every request to the server, from the lab or from any other client, stored in SQLite. |
 
 ![Inspector: every token with its probability and alternatives](docs/images/inspector.png)
@@ -104,11 +125,26 @@ endpoints:
 
 ### Models
 
+In training order (this is also the order of the model picker):
+
 | id | weights | what it is |
 |---|---|---|
-| `smollm3` | `mlx-community/SmolLM3-3B-8bit` | Post-trained chat model, reasoning off |
-| `smollm3-think` | same weights | Reasoning on: `<think>` comes back as `reasoning_content` |
+| `smollm3-random` | built locally, no download | The architecture before any training: random weights (Normal(0, 0.02)). Perplexity ≈ 250,000, worse than guessing uniformly. |
 | `smollm3-base` | `mlx-community/SmolLM3-3B-Base-8bit` | Pretrained only. Default for `/v1/completions`. Chat requests become a plain `User:`/`Assistant:` transcript. |
+| `smollm3-midtrain` | checkpoint `it-mid-training` | After mid-training on reasoning traces |
+| `smollm3-sft` | checkpoint `it-SFT` | After supervised fine-tuning |
+| `smollm3-apo` | checkpoint `it-soup-APO` | After preference optimization (APO), before the final merge |
+| `smollm3` | `mlx-community/SmolLM3-3B-8bit` | The released chat model, reasoning off |
+| `smollm3-think` | same weights | Reasoning on: `<think>` comes back as `reasoning_content` |
+
+The intermediate checkpoints come from
+[`HuggingFaceTB/SmolLM3-3B-checkpoints`](https://huggingface.co/HuggingFaceTB/SmolLM3-3B-checkpoints) and are
+downloaded on demand (~6.2 GB each, converted to 8-bit MLX and kept at ~3.3 GB in `~/.smol-lab/models/`):
+
+```bash
+uv run smol-lab-fetch --list        # what's downloaded, free disk
+uv run smol-lab-fetch sft apo       # or: midtrain
+```
 
 ### API
 
@@ -122,7 +158,7 @@ endpoints:
 | `POST /api/tokenize` | Tokens with ids and raw bytes |
 | `POST /api/score` | How surprised the model is by exact text: per-token log-probabilities, loss, perplexity (≤ 2,048 tokens) |
 | `GET /api/runs`, `GET /api/runs/{id}`, `DELETE /api/runs` | The run log |
-| `GET /api/tools`, `POST /api/tools/call` | Demo tools: `wikipedia_search` (live), `calculator`, `get_weather` (fake data) |
+| `GET /api/tools`, `POST /api/tools/call` | Demo tools: `wikipedia_search` (live; splits comparisons like "X vs Y" into one search per topic) and `wikipedia_view_page` (read a page by section, in parts, or with `find=`), `calculator`, `get_weather` (fake data), and `web_search` (Tavily; only offered when `TAVILY_API_KEY` is set) |
 
 Extra request fields (OpenAI clients pass these via `extra_body`):
 
@@ -153,6 +189,7 @@ smol_lab/
   lab_api.py       /api/* endpoints
   db.py            SQLite run log (~/.smol-lab/runs.sqlite3, override with SMOL_LAB_DB)
   tools.py         demo tools
+  checkpoints.py   `smol-lab-fetch`: download + convert official training-stage checkpoints
   cli.py           `smol`: a standalone terminal client (no server needed)
   web/             the lab UI: one HTML page, plain JS, no build step
 evals/             tool-calling and hallucination experiments (see docs/findings.md)
@@ -188,9 +225,7 @@ uv run pytest -m "not model"  # fast tests only
 
 ## Ideas / roadmap
 
-- "Watch it learn": serve intermediate pretraining checkpoints from
-  [`HuggingFaceTB/SmolLM3-3B-checkpoints`](https://huggingface.co/HuggingFaceTB/SmolLM3-3B-checkpoints) (pretraining
-  steps, long-context stages, and the mid-training → SFT → APO post-training stages).
+- "Watch it learn": also offer pretraining-step checkpoints (one every 94B tokens) and plot loss across them.
 - Browse the post-training data ([`smoltalk2`](https://huggingface.co/datasets/HuggingFaceTB/smoltalk2)) rendered
   exactly as the model trained on it.
 - LoRA fine-tune the base model yourself with `mlx_lm.lora` and compare.

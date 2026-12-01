@@ -11,6 +11,7 @@ Usage (run ensure_server.sh first):
               [--tools calculator,wikipedia_search,get_weather] [--choice auto|required|none]
               [--context N] [--max N] [--temp T] [--seed S] [--history file.json] [--run-tools]
   lab.py render "message" [--model smollm3] [--system S] [--tools ...] [--think] [--context N]
+                 [--reply "assistant reply"] [--score smollm3-base,smollm3-sft,...]
   lab.py compare "prompt" [--max 80] [--temp 0.7]
   lab.py run <run_id> [--show 60]
   lab.py runs [--n 10]
@@ -81,7 +82,7 @@ def status(a):
     h = call("/health")
     print(f"smol-lab {h['version']} at {base_url()} · loaded: {', '.join(h['loaded']) or 'none'}")
     for m in call("/api/models")["models"]:
-        print(f"  {m['id']:14} {m['stage']:13} {'downloaded' if m['downloaded'] else 'NOT downloaded'}"
+        print(f"  {m['id']:17} {m['stage']:17} {'downloaded' if m['downloaded'] else 'NOT downloaded'}"
               f"{' · loaded' if m['loaded'] else ''}")
 
 
@@ -188,6 +189,8 @@ def chat(a):
 
 def render(a):
     messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.text}]
+    if a.reply:
+        messages.append({"role": "assistant", "content": a.reply})
     body = {"model": a.model, "messages": messages, "enable_thinking": a.think}
     if a.context:
         body["context_limit"] = a.context
@@ -203,14 +206,32 @@ def render(a):
         print(f"[warning] {w}")
     print("----- exact text the model sees -----")
     print(r["text"])
+    for m in [m.strip() for m in (a.score or "").split(",") if m.strip()]:
+        sc = call("/api/score", {"text": r["text"], "model": m})
+        print(f"score with {m:17} perplexity {sc['perplexity']:.2f} · loss {sc['loss_nats']:.3f} nats/token")
 
 
 def compare(a):
-    base = call("/v1/completions", {"model": "smollm3-base", "prompt": a.text, "max_tokens": a.max, "temperature": a.temp})
-    chat_ = call("/v1/chat/completions", {"model": "smollm3", "messages": [{"role": "user", "content": a.text}],
-                                          "max_tokens": a.max, "temperature": a.temp})
-    print(f"=== BASE (pretrained) continues the raw text · run {base['smol_lab']['run_id']}\n{a.text}{base['choices'][0]['text']}\n")
-    print(f"=== POST-TRAINED answers it as a chat message · run {chat_['smol_lab']['run_id']}\n{chat_['choices'][0]['message']['content']}")
+    """Same prompt to several models. No chat template (random, base) -> raw text continuation;
+    chat template -> the prompt as a user message."""
+    info = {m["id"]: m for m in call("/api/models")["models"]}
+    for mid in [m.strip() for m in a.models.split(",") if m.strip()]:
+        m = info.get(mid)
+        if m is None:
+            print(f"=== {mid}: unknown model (choose from {', '.join(info)})\n"); continue
+        head = f"=== {m['stage']} · {mid}"
+        if not m["downloaded"]:
+            print(f"{head}: not downloaded (uv run smol-lab-fetch {mid}, ~6 GB download, 3.3 GB kept)\n"); continue
+        if m["chat_template"]:
+            r = call("/v1/chat/completions", {"model": mid, "messages": [{"role": "user", "content": a.text}],
+                                              "max_tokens": a.max, "temperature": a.temp, "seed": a.seed})
+            msg = r["choices"][0]["message"]
+            text = (f"<think>{msg['reasoning_content']}</think>\n" if msg.get("reasoning_content") else "") + (msg["content"] or "")
+            print(f"{head} · answers it as a chat message · run {r['smol_lab']['run_id']}\n{text}\n")
+        else:
+            r = call("/v1/completions", {"model": mid, "prompt": a.text, "max_tokens": a.max,
+                                         "temperature": a.temp, "seed": a.seed})
+            print(f"{head} · continues the raw text · run {r['smol_lab']['run_id']}\n{a.text}{r['choices'][0]['text']}\n")
 
 
 def run(a):
@@ -263,9 +284,18 @@ def main():
     s.set_defaults(fn=chat)
     s = sub.add_parser("render"); s.add_argument("text"); s.add_argument("--model", default="smollm3")
     s.add_argument("--system"); s.add_argument("--tools"); s.add_argument("--think", action="store_true")
-    s.add_argument("--context", type=int); s.set_defaults(fn=render)
-    s = sub.add_parser("compare"); s.add_argument("text"); s.add_argument("--max", type=int, default=80)
-    s.add_argument("--temp", type=float, default=0.7); s.set_defaults(fn=compare)
+    s.add_argument("--context", type=int)
+    s.add_argument("--reply", help="add this assistant reply after the message")
+    s.add_argument("--score", help="comma-separated models: score the rendered text with each (how at home is each "
+                                   "training stage in this exact format?)")
+    s.set_defaults(fn=render)
+    s = sub.add_parser("compare", help="same prompt to several training stages")
+    s.add_argument("text"); s.add_argument("--max", type=int, default=80)
+    s.add_argument("--models", default="smollm3-base,smollm3",
+                   help="comma-separated, in training order: smollm3-random, smollm3-base, smollm3-midtrain, "
+                        "smollm3-sft, smollm3-apo, smollm3")
+    s.add_argument("--temp", type=float, default=0.7); s.add_argument("--seed", type=int, default=None)
+    s.set_defaults(fn=compare)
     s = sub.add_parser("run"); s.add_argument("run_id"); s.add_argument("--show", type=int, default=60); s.set_defaults(fn=run)
     s = sub.add_parser("runs"); s.add_argument("--n", type=int, default=10); s.set_defaults(fn=runs)
     a = p.parse_args()

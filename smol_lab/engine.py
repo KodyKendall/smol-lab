@@ -5,6 +5,9 @@ Kept deliberately small and explicit, because it is part of what the lab teaches
   * every generated token comes with its log-probability and the top-k alternatives
   * a prefix (KV) cache: a request that shares a prefix with the previous one only
     pays for the new tokens ("cached_tokens" in the metrics)
+  * hybrid models (Nemotron-H): Mamba-2 layers keep one running state instead of one
+    entry per token, so the cache can't be cut back to an earlier point. We keep
+    snapshots of it at the points a chat is likely to come back to instead.
 
 All methods must be called from a single thread (see worker.py).
 """
@@ -36,9 +39,28 @@ def read_arch(config: dict) -> dict:
         # Layers without rotary position embeddings ("NoPE"); SmolLM3 skips RoPE every 4th layer.
         "nope_layers": (len(nope) - sum(nope)) if isinstance(nope, list) else None,
     }
-    if layers and kv_heads and head_dim:
-        # K and V, per layer, per KV head, per dimension, 2 bytes (16-bit activations).
-        arch["kv_bytes_per_token"] = 2 * layers * kv_heads * head_dim * 2
+    pattern = config.get("hybrid_override_pattern")   # Nemotron-H: "M" Mamba-2, "*" attention, "-" MLP
+    attn_layers = layers
+    if pattern:
+        attn_layers = pattern.count("*")
+        arch.update({
+            "layer_pattern": pattern,
+            "attention_layers": attn_layers,
+            "mamba_layers": pattern.count("M"),
+            "mlp_layers": pattern.count("-"),
+            "positional_encoding": "none (attention layers have no RoPE; Mamba layers carry order)",
+        })
+        mh, md, n = config.get("mamba_num_heads"), config.get("mamba_head_dim"), config.get("ssm_state_size")
+        if mh and md and n:
+            conv_dim = mh * md + 2 * config.get("n_groups", 1) * n
+            per_layer = (config.get("conv_kernel", 4) - 1) * conv_dim + mh * md * n
+            arch["mamba_state_bytes"] = pattern.count("M") * per_layer * 2   # fixed, any context length
+    else:
+        arch["attention_layers"] = layers
+    arch["tied_embeddings"] = config.get("tie_word_embeddings", config.get("model_type") != "nemotron_h")
+    if attn_layers and kv_heads and head_dim:
+        # K and V, per attention layer, per KV head, per dimension, 2 bytes (16-bit activations).
+        arch["kv_bytes_per_token"] = 2 * attn_layers * kv_heads * head_dim * 2
     return arch
 
 
@@ -61,23 +83,44 @@ def _byte_decoder() -> dict:
     return _BYTE_DECODER
 
 
-class MLXEngine:
-    def __init__(self, spec: ModelSpec):
-        from mlx_lm import load
-        from mlx_lm.models.cache import make_prompt_cache
+def random_model(path: str, seed: int = 0, std: float = 0.02):
+    """SmolLM3's architecture with untrained weights, built from `path`'s config.
 
-        self.spec = spec
-        self.path = resolve_repo(spec.repo)
-        self.model, wrapper = load(self.path)
-        self.tok = wrapper._tokenizer            # the Hugging Face tokenizer
-        self.eos_ids = set(wrapper.eos_token_ids)
-        self.cache = make_prompt_cache(self.model)
-        self.cached: list[int] = []              # token ids currently held in the KV cache
-        with open(os.path.join(self.path, "config.json")) as f:
-            self.arch = read_arch(json.load(f))
-        self.last_stats: dict = {}
+    Mirrors the usual transformers init: every matrix ~ Normal(0, initializer_range),
+    norm scales = 1. (nanotron's exact init differs in details; the behavior, near-uniform
+    next-token probabilities, is the same.) Quantized to 8-bit like the other models.
+    """
+    import copy
+    from pathlib import Path
 
-    # ------------------------------------------------------------------ tokenizer
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten, tree_unflatten
+    from mlx_lm.utils import _get_classes, load_config, load_tokenizer
+
+    config = copy.deepcopy(load_config(Path(path)))
+    config.pop("quantization", None)
+    config.pop("quantization_config", None)
+    std = config.get("initializer_range", std)
+    model_class, args_class = _get_classes(config)
+    model = model_class(args_class.from_dict(config))
+    mx.random.seed(seed)
+    params = []
+    for name, p in tree_flatten(model.parameters()):
+        if "norm" in name:
+            params.append((name, mx.ones(p.shape, dtype=mx.bfloat16)))
+        else:
+            params.append((name, (mx.random.normal(p.shape) * std).astype(mx.bfloat16)))
+    model.update(tree_unflatten(params))
+    nn.quantize(model, group_size=64, bits=8)
+    mx.eval(model.parameters())
+    model.eval()
+    return model, load_tokenizer(Path(path), eos_token_ids=config.get("eos_token_id"))
+
+
+class TokenizerMixin:
+    """Text <-> token ids. Needs self.tok (a Hugging Face tokenizer)."""
+
     def encode(self, text: str) -> list[int]:
         return self.tok.encode(text, add_special_tokens=False)
 
@@ -99,16 +142,75 @@ class MLXEngine:
                 out.append(" ".join(f"{b:02x}" for b in piece.encode()))
         return out
 
+
+class TokenizerEngine(TokenizerMixin):
+    """Only a model's tokenizer and config: the tokenizer pages don't need its weights
+    (a 9B model is 9 GB of memory just to count tokens)."""
+    model = None
+
+    def __init__(self, spec: ModelSpec):
+        from transformers import AutoTokenizer
+        from .chat_format import dialect_of
+        self.spec = spec
+        self.dialect = dialect_of(spec)
+        self.path = resolve_repo(spec.repo)
+        self.tok = AutoTokenizer.from_pretrained(self.path)
+        self.special_ids = {i for i, t in self.tok.added_tokens_decoder.items() if t.special}
+        with open(os.path.join(self.path, "config.json")) as f:
+            self.config = json.load(f)
+        self.arch = read_arch(self.config)
+
+
+class MLXEngine(TokenizerMixin):
+    def __init__(self, spec: ModelSpec):
+        from mlx_lm import load
+        from mlx_lm.models.cache import make_prompt_cache
+
+        from mlx_lm.models.cache import can_trim_prompt_cache
+        from .chat_format import dialect_of
+
+        self.spec = spec
+        self.dialect = dialect_of(spec)
+        self.path = resolve_repo(spec.repo)
+        if spec.family.startswith("nanochat"):
+            from . import nanochat_mlx  # noqa: F401  registers model_type "nanochat" with mlx_lm
+        if spec.random_init:
+            self.model, wrapper = random_model(self.path)
+        else:
+            self.model, wrapper = load(self.path)
+        self.tok = wrapper._tokenizer            # the Hugging Face tokenizer
+        self.eos_ids = set(wrapper.eos_token_ids)
+        self.cache = make_prompt_cache(self.model)
+        self.cached: list[int] = []              # token ids currently held in the KV cache
+        self.trimmable = can_trim_prompt_cache(self.cache)   # False for Mamba layers
+        self.snaps: list = []                    # (tokens, saved cache state), newest first
+        self.special_ids = {i for i, t in self.tok.added_tokens_decoder.items() if t.special}
+        with open(os.path.join(self.path, "config.json")) as f:
+            self.arch = read_arch(json.load(f))
+        self.last_stats: dict = {}
+
+    # ------------------------------------------------------------------ chat template
     def apply_chat_template(self, messages, *, tools=None, enable_thinking=False) -> str:
+        if self.dialect.name == "nemotron":
+            # Nemotron reads "/think" or "/no_think" from the system prompt (the template
+            # strips the flag out again) and takes tools as standard OpenAI definitions.
+            flag = "/think" if enable_thinking else "/no_think"
+            msgs = [dict(m) for m in messages]
+            if msgs and msgs[0]["role"] == "system":
+                msgs[0]["content"] = (msgs[0]["content"] + " " + flag).strip()
+            else:
+                msgs.insert(0, {"role": "system", "content": flag})
+            return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                                **({"tools": tools} if tools else {}))
         kw = {"xml_tools": [json.dumps(t) for t in tools]} if tools else {}
         return self.tok.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True,
             enable_thinking=enable_thinking, **kw)
 
     # ------------------------------------------------------------------ KV cache
-    def _sync_cache(self, tokens: list[int]) -> tuple[list[int], int]:
+    def _sync_cache(self, tokens: list[int], snapshot_at: int | None = None) -> tuple[list[int], int]:
         """Keep the longest cached prefix shared with `tokens`; return (tokens to feed, reused)."""
-        from mlx_lm.models.cache import trim_prompt_cache
+        from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
         n = 0
         for a, b in zip(self.cached, tokens):
             if a != b:
@@ -116,24 +218,88 @@ class MLXEngine:
             n += 1
         n = min(n, len(tokens) - 1)               # always feed at least one token
         if len(self.cached) > n:
-            trim_prompt_cache(self.cache, len(self.cached) - n)
+            if self.trimmable:
+                trim_prompt_cache(self.cache, len(self.cached) - n)
+            else:
+                # A Mamba state can't be rewound: go back to the longest snapshot the new
+                # prompt starts with, or read everything again.
+                fits = [sn for sn in self.snaps
+                        if len(sn[0]) < len(tokens) and tokens[:len(sn[0])] == sn[0]]
+                best = max(fits, key=lambda sn: len(sn[0]), default=None)
+                if best:
+                    self._restore(best)
+                    n = len(best[0])
+                else:
+                    self.cache, n = make_prompt_cache(self.model), 0
         self.cached = list(tokens[:n])
-        return tokens[n:], n
+        reused = n
+        if not self.trimmable and snapshot_at and n < snapshot_at < len(tokens):
+            self._prefill(tokens[n:snapshot_at])
+            self.cached = list(tokens[:snapshot_at])
+            self._snapshot()
+            n = snapshot_at
+        return tokens[n:], reused
 
-    def _record_cache(self, ids: list[int], ok: bool):
-        """Generation is pipelined, so the cache can be a token ahead of what we saw."""
-        from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
-        off = getattr(self.cache[0], "offset", None)
-        if not ok or off is None:
+    def _offset(self):
+        for c in self.cache:                      # Mamba layers don't count tokens
+            off = getattr(c, "offset", None)
+            if off is not None:
+                return off
+        return None
+
+    def _record_cache(self, fed: list[int], ok: bool):
+        """`fed` is every token the model consumed: the prompt plus every generated
+        token, including a final end-of-sequence one (generation is pipelined, so each
+        yielded token was already fed). Attention caches are trimmed back to `keep`
+        by the caller; a Mamba cache keeps the extra token."""
+        from mlx_lm.models.cache import make_prompt_cache
+        off = self._offset()
+        if not ok or off is None or off != len(fed):
             self.cache, self.cached = make_prompt_cache(self.model), []
             return
-        if off > len(ids):
-            trim_prompt_cache(self.cache, off - len(ids))
-            off = len(ids)
-        self.cached = list(ids[:off])
+        self.cached = list(fed)
 
     def reset_cache(self):
         self._record_cache([], ok=False)
+        self.snaps = []
+
+    MAX_SNAPSHOTS = 4
+
+    def _snapshot(self):
+        """Save the whole cache (Mamba states + attention KV). Arrays are immutable
+        values in MLX, so keeping references (and slices of the KV buffers) is a copy."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache, KVCache
+        saved = []
+        for c in self.cache:
+            if type(c) is KVCache:
+                k, v, off = c.state
+                saved.append(("kv", (k[..., :off, :], v[..., :off, :], off) if k is not None else None))
+            elif type(c) is ArraysCache:
+                arrays, lp, lengths = c.state
+                saved.append(("arrays", (list(arrays), lp, lengths)))
+            else:
+                return
+        mx.eval([st[:2] for kind, st in saved if kind == "kv" and st] +
+                [st[0] for kind, st in saved if kind == "arrays"])
+        toks = list(self.cached)
+        self.snaps = [(toks, saved)] + [sn for sn in self.snaps if sn[0] != toks]
+        del self.snaps[self.MAX_SNAPSHOTS:]
+
+    def _restore(self, snap):
+        toks, saved = snap
+        for c, (kind, st) in zip(self.cache, saved):
+            if kind == "kv":
+                c.keys, c.values, c.offset = st if st else (None, None, 0)
+            else:
+                c.state = (list(st[0]), st[1], st[2])
+        self.cached = list(toks)
+
+    def _prefill(self, tokens, step=2048):
+        import mlx.core as mx
+        for i in range(0, len(tokens), step):
+            self.model(mx.array(tokens[i:i + step])[None], cache=self.cache)
+            mx.eval([c.state for c in self.cache])
 
     def score(self, ids: list[int]) -> dict:
         """Teacher forcing: the log-probability the model assigns to each actual
@@ -182,7 +348,7 @@ class MLXEngine:
     # ------------------------------------------------------------------ generation
     def generate(self, prompt_ids: list[int], *, max_tokens: int, temperature: float,
                  top_p: float, top_logprobs: int = 5, seed: int | None = None,
-                 _capture: dict | None = None):
+                 _capture: dict | None = None, snapshot_at: int | None = None):
         """Yield one dict per generated token:
              {"id", "logprob", "top": [[id, logprob], ...], "eos": bool}
         Log-probabilities are from the model's raw distribution (before temperature/top-p).
@@ -196,10 +362,11 @@ class MLXEngine:
             raise ValueError("empty prompt")
         if seed is not None:
             mx.random.seed(seed)
-        feed, reused = self._sync_cache(prompt_ids)
+        t0 = time.perf_counter()
+        feed, reused = self._sync_cache(prompt_ids, snapshot_at)
+        prefilled = len(prompt_ids) - reused   # includes tokens read before a snapshot
         sampler = make_sampler(temp=temperature, top_p=top_p if temperature > 0 else 0.0)
         mx.reset_peak_memory()
-        t0 = time.perf_counter()
         t_first = t_last = None
         gen_ids: list[int] = []
         ok = True
@@ -238,10 +405,10 @@ class MLXEngine:
             self.last_stats = {
                 "prompt_tokens": len(prompt_ids),
                 "cached_tokens": reused,
-                "prefilled_tokens": len(feed),
+                "prefilled_tokens": prefilled,
                 "completion_tokens": n,
                 "prefill_ms": round(prefill_s * 1000, 1) if prefill_s else None,
-                "prefill_tps": round(len(feed) / prefill_s, 1) if prefill_s else None,
+                "prefill_tps": round(prefilled / prefill_s, 1) if prefill_s else None,
                 "decode_tps": round((n - 1) / decode_s, 1) if decode_s else None,
                 "engine_ms": round((t_end - t0) * 1000, 1),
                 "peak_memory_gb": round(mx.get_peak_memory() / 1e9, 2),

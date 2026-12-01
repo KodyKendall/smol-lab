@@ -32,7 +32,7 @@ def _held_suffix(text: str, stops: list[str]) -> int:
 
 
 def run_generation(engine, prompt_ids, *, max_tokens, temperature, top_p, top_logprobs=5,
-                   stop=(), seed=None, emit, cancel):
+                   stop=(), seed=None, emit, cancel, snapshot_at=None):
     """Run on the worker thread. Emits:
          {"type": "token", "token": {...}, "delta": str}   once per generated token
          {"type": "done", "finish_reason", "text", "tokens", "stats", "stop_hit"}
@@ -42,7 +42,8 @@ def run_generation(engine, prompt_ids, *, max_tokens, temperature, top_p, top_lo
     text, released, tokens = "", 0, []
     finish, stop_hit = "length", None
     gen = engine.generate(prompt_ids, max_tokens=max_tokens, temperature=temperature,
-                          top_p=top_p, top_logprobs=top_logprobs, seed=seed)
+                          top_p=top_p, top_logprobs=top_logprobs, seed=seed,
+                          **({"snapshot_at": snapshot_at} if snapshot_at else {}))
     try:
         for tok in gen:
             tok["text"] = engine.decode([tok["id"]])

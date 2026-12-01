@@ -59,14 +59,28 @@ General background to teach alongside [general]:
   (can fail for very large rows; fall back to downloading one parquet file:
   `https://huggingface.co/api/datasets/HuggingFaceTB/smoltalk2/parquet/SFT/<subset>/0.parquet`). [hub]
 
-## 4. Checkpoints
-`HuggingFaceTB/SmolLM3-3B-checkpoints` has 133 branches [hub]:
-- `stage1-step-40000` … pretraining every 40K steps (and later stages)
-- `lc-4k-to-32k-step-*`, `lc-32k-to-64k-step-*` long-context extension
-- `it-mid-training`, `it-SFT`, `it-soup-APO`, `it-LC-expert` post-training stages
-Each is full precision (~6 GB). To try one in smol-lab it must be converted to MLX
-(check `uv run mlx_lm.convert --help` for revision support) and registered in `smol_lab/models.py`.
-Mention disk cost before suggesting it.
+## 4. Checkpoints and the training-stage models
+`HuggingFaceTB/SmolLM3-3B-checkpoints` has 133 branches, all full-precision transformers weights (~6.2 GB) [hub]:
+- `stage1-step-40000` … `stage3-step-4720000`: pretraining every 40K steps = 94.4B tokens
+  (global batch 2,359,296 tokens; stage 1 to step 3.45M, stage 2 to 4.2M, stage 3 to 4.72M)
+- `lc-4k-to-32k-step-*`, `lc-32k-to-64k-step-*`: long-context extension, every 4K steps
+- `it-mid-training`, `it-SFT`, `it-soup-APO`, `it-LC-expert`: post-training stages
+- No random-initialization checkpoint is published; the earliest is already 94B tokens in.
+
+smol-lab model ids, in training order (`lab.py status` shows which are downloaded):
+
+| id | what | where from |
+|---|---|---|
+| `smollm3-random` | same architecture + tokenizer, random weights (Normal(0, 0.02), seed 0) | built at load time, no download. Not nanotron's exact init |
+| `smollm3-base` | after pretraining + long context | mlx-community 8-bit |
+| `smollm3-midtrain` | branch `it-mid-training` | `uv run smol-lab-fetch midtrain` |
+| `smollm3-sft` | branch `it-SFT` | `uv run smol-lab-fetch sft` |
+| `smollm3-apo` | branch `it-soup-APO` (APO runs averaged, before the final merge) | `uv run smol-lab-fetch apo` |
+| `smollm3` / `smollm3-think` | the released model | mlx-community 8-bit |
+
+Fetched checkpoints are converted to 8-bit MLX in `~/.smol-lab/models/` (~3.3 GB each; needs ~10 GB free
+while converting). Other branches (e.g. a pretraining step) aren't registered; adding one means a new
+`ModelSpec` with `revision=` in `smol_lab/models.py`. Mention the disk cost before suggesting it.
 
 ## 5. Tokenizer and chat template
 - Byte-level BPE, 128,256 tokens. Common words are one token *including their leading space* (`␣the`);
@@ -82,6 +96,27 @@ Mention disk cost before suggesting it.
 - The base model has **no chat template**; smol-lab sends it a plain `User:/Assistant:` transcript. [config]
 
 ## 6. Measured behavior [measured]
+- Random init (`smollm3-random`): next-token entropy 16.05 bits for "The capital of France is" (uniform
+  over 128,256 tokens would be 16.97). Perplexity ≈ 250,000 on the Paris/Tokyo sentence and ≈ 218,000 on
+  its scramble: *worse* than uniform guessing (128,256), because random logits are confidently wrong, and
+  word order doesn't matter to it at all. Output is multilingual token salad.
+- Perplexity per stage (2026-11-27, 8-bit, all deterministic):
+
+  | text | random | base | midtrain | sft | apo | final |
+  |---|---|---|---|---|---|---|
+  | "The capital of France is Paris, and the capital of Japan is Tokyo." | 250,375 | **7.9** | 23.9 | 24.6 | 24.6 | 26.7 |
+  | hand-written `<\|im_start\|>user…assistant\n4<\|im_end\|>` (no system turn, no think block) | n/a | **6.1** | 27.7 | 158.7 | 209.8 | 85.9 |
+  | same exchange rendered by the real chat template (`/api/render`) | n/a | 40.2 | 513.6 | **6.2** | 8.5 | 7.5 |
+
+  Lessons in it: pretraining is the best *plain-text* predictor; every later stage gives some of that up
+  (the "alignment tax" on raw text). Post-trained models are near-certain a chat starts with `system`
+  (−log p ≈ 24–34 for `user`) and that the reply starts with `<think>` (−log p ≈ 22 for `4`): off-template
+  text is extremely surprising to them, on-template text is easy. The mid-training checkpoint hates the final
+  template: it hasn't been taught that format yet (that's SFT's job). Don't claim more than this about why.
+- Same prompt to every stage ("Give me one tip for learning Python.", seed 1, T 0.6): random = token salad;
+  base = continues as a forum post ("I have been learning it for the past couple of weeks…"); midtrain =
+  reasons in `<think>` even with `/no_think` (hasn't learned the switch); SFT = short plain answer; APO = longer,
+  **bold** markdown; final = similar to APO. SFT on "capital of Utah" answered in an explain-like-I'm-five style.
 - Next token after "The capital of France is" (base): ` Paris` 60.7%, ` located` 6.0%, ` a` 3.6%; entropy 3.45 bits.
 - Perplexity (base): "The capital of France is Paris, and the capital of Japan is Tokyo." → **7.9**;
   the same words scrambled → **93.7**.

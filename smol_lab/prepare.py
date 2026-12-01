@@ -13,6 +13,17 @@ DEFAULT_THINK_MAX_TOKENS = 4096
 DEFAULT_COMPLETION_MAX_TOKENS = 128
 
 
+BOS_LABEL = "Beginning-of-sequence token (every training document started with it)"
+
+
+def add_bos(spec, engine, ids: list[int]) -> list[int]:
+    """Put the model's beginning-of-sequence token in front, if it uses one and it isn't there."""
+    if not getattr(spec, "bos", ""):
+        return ids
+    bos = engine.encode(spec.bos)
+    return ids if ids[:len(bos)] == bos else bos + ids
+
+
 class RequestError(ValueError):
     def __init__(self, message, param=None, code=None, extra=None):
         super().__init__(message)
@@ -37,6 +48,11 @@ class Prepared:
     dropped: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     template_messages: list[dict] | None = None
+    # Mamba (Nemotron) caches can't be rewound, so the engine saves a copy of the cache
+    # after this many prompt tokens: where the next turn's prompt will start to differ
+    # (just before the generation prompt). None = no snapshot needed.
+    snapshot_at: int | None = None
+    starts_in_reasoning: bool = False   # prompt ends inside an open <think> (Nemotron)
 
     def context_info(self, arch: dict) -> dict:
         n = len(self.prompt_ids)
@@ -108,9 +124,10 @@ def prepare_chat(engine, spec, body: dict) -> Prepared:
     if tools and not spec.chat_template:
         warnings.append("The base model was never trained on tool calling; tools were ignored.")
         tools = None
-    prefill = cf.forced_prefill(tool_choice, tools) if spec.chat_template else ""
+    dialect = cf.dialect_of(spec)
+    prefill = cf.forced_prefill(tool_choice, tools, dialect) if spec.chat_template else ""
 
-    tmsgs = cf.to_template_messages(messages)
+    tmsgs = cf.to_template_messages(messages, dialect if spec.chat_template else cf.SMOL)
     if not spec.chat_template:
         if think:
             warnings.append("The base model has no reasoning mode; enable_thinking was ignored.")
@@ -123,6 +140,9 @@ def prepare_chat(engine, spec, body: dict) -> Prepared:
             segs = cf.template_segments(engine, msgs, text, tools, think)
         else:
             text, segs = cf.base_transcript(msgs)
+            if spec.bos:
+                text = spec.bos + text
+                segs.insert(0, {"kind": "bos", "text": spec.bos, "label": BOS_LABEL})
         if prefill:
             text += prefill
             segs.append({"kind": "prefill", "text": prefill,
@@ -155,8 +175,25 @@ def prepare_chat(engine, spec, body: dict) -> Prepared:
     if dropped:
         warnings.append(f"Dropped {len(dropped)} oldest message(s) to fit context_limit={limit}.")
 
-    return Prepared("chat", ids, text, _count(segs, engine), max_tokens, limit, temp, top_p, stop,
+    prep = Prepared("chat", ids, text, _count(segs, engine), max_tokens, limit, temp, top_p, stop,
                     body.get("seed"), think, tools, prefill, dropped, warnings, tmsgs)
+    prep.snapshot_at = _branch_point(engine, ids, text, segs)
+    prep.starts_in_reasoning = spec.chat_template and not prefill and text.rstrip().endswith("<think>")
+    return prep
+
+
+def _branch_point(engine, ids, text, segs):
+    """Token count of the prompt before the generation prompt, if those tokens are
+    exactly a prefix of `ids` (they are when the cut falls on a special token)."""
+    if getattr(engine, "trimmable", True):
+        return None
+    gen = next((s for s in reversed(segs) if s["kind"] == "generation_prompt"), None)
+    if not gen or not text.endswith(gen["text"]) and gen["text"] not in text:
+        return None
+    head = text[:text.rfind(gen["text"])]
+    head_ids = engine.encode(head)
+    n = len(head_ids)
+    return n if 0 < n < len(ids) and ids[:n] == head_ids else None
 
 
 def prepare_completion(engine, spec, body: dict) -> Prepared:
@@ -170,6 +207,10 @@ def prepare_completion(engine, spec, body: dict) -> Prepared:
         raise RequestError("'prompt' must be a non-empty string", "prompt")
     temp, top_p, stop = _sampling(spec, body, "completion")
     limit, max_tokens = _limits(engine, body, DEFAULT_COMPLETION_MAX_TOKENS)
+    n_bos = len(engine.encode(spec.bos)) if spec.bos else 0
+    if spec.bos and prompt.startswith(spec.bos):
+        prompt = prompt[len(spec.bos):]
+    limit -= n_bos                      # room taken by the BOS token
     strategy = body.get("truncation", "truncate_left")
     if strategy not in ("truncate_left", "error"):
         raise RequestError("truncation must be 'truncate_left' or 'error'", "truncation")
@@ -189,5 +230,8 @@ def prepare_completion(engine, spec, body: dict) -> Prepared:
         max_tokens = min(max_tokens, limit - len(ids))
     text = engine.decode(ids)
     segs = [{"kind": "prompt", "text": text, "tokens": len(ids), "label": "Raw prompt (no template)"}]
+    if n_bos:
+        ids, text, limit = add_bos(spec, engine, ids), spec.bos + text, limit + n_bos
+        segs.insert(0, {"kind": "bos", "text": spec.bos, "tokens": n_bos, "label": BOS_LABEL})
     return Prepared("completion", ids, text, segs, max_tokens, limit, temp, top_p, stop,
                     body.get("seed"), dropped=dropped, warnings=warnings)

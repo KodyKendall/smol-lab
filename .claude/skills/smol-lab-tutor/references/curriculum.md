@@ -42,6 +42,10 @@ are all counted in tokens.
 - **The loss itself:** `L score "The capital of France is Paris, and the capital of Japan is Tokyo."`
   then the scrambled version `L score "Tokyo is Japan of capital the and, Paris is France of capital The."`
   (perplexity ≈ 8 vs ≈ 94).
+- **Before any training:** score the same two sentences with `--model smollm3-random` (≈ 250,000 vs ≈ 218,000).
+  Ask first: "what perplexity would a model that knows nothing get?" (most say 128,256 = vocab size; random
+  weights do *worse*, since they're confidently wrong). Then `L compare "Once upon a time" --models smollm3-random,smollm3-base`.
+  The gap between those two numbers is everything 11.2T tokens of pretraining bought.
 - Have them write a sentence only they would write (their name, their project) and score it: the surprising
   tokens are things the model couldn't have known.
 **Notice:** `-log p` per token *is* the training loss for that token; the score output's average is exactly
@@ -60,13 +64,20 @@ grammar, code style: all of it is learned only as a side effect of this one obje
 distribution. Logprobs in the inspector are the raw distribution, before temperature/top-p.
 **Check:** "Does temperature 0 make the model smarter?"
 
-## 4. Base vs post-trained (15 min) — UI: Base vs chat
+## 4. Base vs post-trained (15 min) — UI: Training stages
 **Goal:** what post-training changes, and what it doesn't.
 - `L compare "What is the capital of Utah?"`, `L compare "Give me three tips for learning Python."`
 - **Knowledge check:** `L next "The capital of Utah is" --model smollm3-base`: the base model *knows*.
-- **Format surprise:** score the same chat-formatted text with both models:
+- **Format surprise:** score a hand-written chat exchange with both models:
   `L score "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>" --model smollm3-base`
-  then `--model smollm3`. The chat model is far less surprised by the special tokens: it was trained on them.
+  then `--model smollm3`. Ask them to predict which is less surprised. Surprise: the *base* model (ppl ≈ 6 vs ≈ 86).
+  Look at the per-token table: the chat model is near-certain the conversation starts with `system` and the
+  reply with `<think>`, because its template *always* puts them there. Then score the exact templated string:
+  `L render "What is 2+2?" --reply 4 --score smollm3-base,smollm3-midtrain,smollm3-sft,smollm3-apo,smollm3`
+  and the ranking flips (base ≈ 40, mid-training ≈ 514, SFT ≈ 6, final ≈ 7). Post-training makes the
+  model an expert in one exact format (facts §6).
+- **Stage by stage** (if downloaded): `L compare "What is the capital of Utah?" --models smollm3-base,smollm3-midtrain,smollm3-sft,smollm3-apo,smollm3 --seed 1`.
+  Ask them to predict at which stage it first answers like an assistant.
 **Notice:** knowledge comes from pretraining; behavior (answering, formatting, stopping) comes from post-training.
 **Connect to training:** mid-training (reasoning traces) → SFT (millions of chat examples, smoltalk2 SFT has
 3.38M rows) → APO (preferences) → merging. Optionally show one real SFT row (see facts §3 for the URL).
@@ -125,12 +136,19 @@ lengths it was trained on (YaRN stretches further at some quality cost).
   answers of similar length).
 **Notice:** DPO-style training increases log p(chosen) − log p(rejected), measured against a frozen reference
 model so it doesn't drift too far. You just computed the inputs to that loss by hand.
+- **The real thing, if `smollm3-sft` and `smollm3-apo` are downloaded:** APO started from SFT, so SFT is the
+  reference model. Score the same chat-formatted answer with `--model smollm3-sft` and `--model smollm3-apo`.
+  log p_APO(answer) − log p_SFT(answer) is exactly the "implicit reward" DPO-family training pushes up for chosen
+  answers and down for rejected ones. Have them find an answer APO likes more than SFT did (a polite, well-formatted
+  one) and one it likes less (curt or rambling).
 **Connect to training:** SmolLM3 used APO (anchored preference optimization, a DPO-family method) on
 smoltalk2's `Preference` config.
 **Check:** "Why keep a reference model during preference training?"
 
 ## 10. Go further (open-ended)
-- **Watch it learn:** checkpoints (facts §4). Ask before downloading (~6 GB each).
+- **Watch it learn:** the training stages are in the picker (facts §4). Score one sentence with every
+  downloaded stage and plot perplexity vs stage. Other checkpoints (e.g. early pretraining steps) need a new
+  model entry; ask before downloading (~6 GB each).
 - **Fine-tune it yourself (LoRA):** `mlx_lm.lora` on a small slice of `smol-smoltalk` turns the *base* model
   into a mini chat model. Verify flags with `uv run mlx_lm.lora --help` first; it trains on chat-formatted
   JSONL. Small runs (a few hundred steps) take minutes on a Mac; then compare with lesson 4.

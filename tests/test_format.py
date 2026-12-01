@@ -87,3 +87,53 @@ def test_length_finish_and_eos():
     events = []
     run_generation(eng, [1], max_tokens=50, temperature=0, top_p=1, emit=events.append, cancel=threading.Event())
     assert events[-1]["finish_reason"] == "stop" and events[-1]["tokens"][-1]["eos"]
+
+
+# ---------------------------------------------------------------- Nemotron dialect
+def test_nemotron_tool_calls_are_a_json_list():
+    from smol_lab import chat_format as cf
+    sp = cf.TagSplitter(cf.NEMOTRON)
+    chunks = sp.feed('Sure.<TOOLCALL>[{"name": "get_weather", "arguments": {"city": "SLC"}}, '
+                     '{"name": "calculator", "arguments": "{\\"expression\\": \\"2+2\\"}"}]</TOOLCALL>')
+    out = cf.finish_parse(sp, chunks + sp.flush())
+    assert out["content"] == "Sure."
+    assert [c["function"]["name"] for c in out["tool_calls"]] == ["get_weather", "calculator"]
+    assert json.loads(out["tool_calls"][1]["function"]["arguments"]) == {"expression": "2+2"}
+
+
+def test_nemotron_reply_can_start_inside_think():
+    from smol_lab import chat_format as cf
+    sp = cf.TagSplitter(cf.NEMOTRON, mode="reasoning")    # prompt ended with "<think>\n"
+    out = cf.finish_parse(sp, sp.feed("Let me add.\n</think>\n4") + sp.flush())
+    assert out["reasoning"] == "Let me add." and out["content"] == "4"
+
+
+def test_nemotron_forced_prefill():
+    from smol_lab import chat_format as cf
+    assert cf.forced_prefill("required", [{}], cf.NEMOTRON) == '<TOOLCALL>[{"name": "'
+
+
+def test_nemotron_segments_with_real_template():
+    """Uses only Nemotron's tokenizer files (no weights); skipped if not converted."""
+    import pytest
+    from smol_lab.models import MODELS, is_downloaded
+    spec = MODELS["nemotron"]
+    if not is_downloaded(spec.repo):
+        pytest.skip("Nemotron not converted")
+    from smol_lab.engine import TokenizerEngine
+    from smol_lab import chat_format as cf
+    from smol_lab.engine import MLXEngine
+    eng = TokenizerEngine(spec)
+    eng.apply_chat_template = lambda m, **kw: MLXEngine.apply_chat_template(eng, m, **kw)
+    for msgs, kinds in [
+        ([{"role": "user", "content": "Hi"}], ["system", "user", "generation_prompt"]),
+        ([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Yo"}],
+         ["system", "user", "generation_prompt"]),            # trailing assistant: continued
+        ([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
+          {"role": "assistant", "content": "Yo"}, {"role": "user", "content": "Again"}],
+         ["system", "user", "assistant", "user", "generation_prompt"]),
+    ]:
+        tm = cf.to_template_messages(msgs, cf.NEMOTRON)
+        text = eng.apply_chat_template(tm, enable_thinking=False)
+        assert [s["kind"] for s in cf.template_segments(eng, tm, text, None, False)] == kinds
+        assert "/no_think" not in text and text.startswith("<SPECIAL_10>System")

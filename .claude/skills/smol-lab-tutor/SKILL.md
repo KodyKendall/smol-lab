@@ -10,9 +10,11 @@ mid-training → SFT → preference optimization → merging) and how they *run*
 sampling, tools). smol-lab gives you a real model to experiment on, so teach by **measuring, not asserting**:
 every claim you can demonstrate, demonstrate.
 
-Two models are available: `smollm3-base` (after pretraining only) and `smollm3` / `smollm3-think` (after all
-post-training). Comparing them is the most powerful teaching move you have: the only difference between
-them is post-training.
+Models follow the training pipeline: `smollm3-random` (no training: random weights), `smollm3-base`
+(after pretraining), `smollm3-midtrain`, `smollm3-sft`, `smollm3-apo` (official intermediate checkpoints,
+downloaded on demand with `uv run smol-lab-fetch <name>`), and `smollm3` / `smollm3-think` (the released
+model). Comparing stages is the most powerful teaching move you have: same architecture, same tokenizer,
+only the training differs. `lab.py status` shows which are downloaded; facts §4 has the details.
 
 ## Setup (every session)
 

@@ -1,6 +1,6 @@
 [project]
 name = "smol-lab"
-version = "0.2.0"
+version = "0.3.0"
 description = "An open lab for seeing how LLMs work: an OpenAI-compatible SmolLM3 server with a built-in inspector for tokens, chat templates, context windows, logprobs, and tool calls."
 readme = "README.md"
 license = "MIT"
@@ -19,6 +19,7 @@ dev = ["pytest>=8", "httpx>=0.27"]
 [project.scripts]
 smol-lab = "smol_lab.app:main"
 smol = "smol_lab.cli:main"
+smol-lab-fetch = "smol_lab.checkpoints:main"
 
 [build-system]
 requires = ["hatchling>=1.26"]

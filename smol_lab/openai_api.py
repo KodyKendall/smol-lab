@@ -2,7 +2,7 @@
 
 Standard fields work as usual (messages, temperature, top_p, max_tokens, stop, seed,
 stream, logprobs/top_logprobs, tools/tool_choice). Extra request fields:
-  enable_thinking   bool, turn SmolLM3's <think> reasoning on (or use model "smollm3-think")
+  enable_thinking   bool, turn <think> reasoning on (or use model "smollm3-think" / "nemotron-think")
   context_limit     int, pretend the context window is this small (to watch truncation)
   truncation        "drop_oldest" | "error"  (chat), "truncate_left" | "error" (completions)
 Every response carries an extra "smol_lab" object with the run id and an inspector link;
@@ -50,6 +50,9 @@ async def _setup(request: Request, body: dict, prepare):
         return None, error(404, f"The model '{model_id}' does not exist. Try one of: "
                                 f"{', '.join(MODELS)}", param="model", code="model_not_found")
     spec = MODELS[model_id]
+    if not st.registry.available(model_id):
+        return None, error(404, f"The model '{model_id}' is not downloaded yet. Run: uv run smol-lab-fetch "
+                                f"{model_id}", param="model", code="model_not_downloaded")
     try:
         engine = await st.worker.call(st.registry.engine, model_id)
         prep = await st.worker.call(prepare, engine, spec, body)
@@ -63,7 +66,7 @@ def _job(engine, prep: Prepared, k: int):
         run_generation(engine, prep.prompt_ids, max_tokens=prep.max_tokens,
                        temperature=prep.temperature, top_p=prep.top_p,
                        top_logprobs=max(5, k), stop=prep.stop, seed=prep.seed,
-                       emit=emit, cancel=cancel)
+                       emit=emit, cancel=cancel, snapshot_at=prep.snapshot_at)
     return job
 
 
@@ -132,7 +135,8 @@ async def chat_completions(request: Request):
     cid, created = f"chatcmpl-{run_id}", int(time.time())
     job = _job(engine, prep, k)
 
-    splitter = cf.TagSplitter()
+    splitter = cf.TagSplitter(cf.dialect_of(spec) if spec.chat_template else cf.SMOL,
+                              "reasoning" if prep.starts_in_reasoning else "content")
     if prep.prefill:
         splitter.feed(prep.prefill)
 

@@ -34,7 +34,8 @@ def sse_events(resp):
 
 def test_models(client):
     ids = [m["id"] for m in client.get("/v1/models").json()["data"]]
-    assert ids == ["smollm3", "smollm3-think", "smollm3-base"]
+    assert ids == ["smollm3-random", "smollm3-base", "smollm3-midtrain", "smollm3-sft", "smollm3-apo",
+                   "smollm3", "smollm3-think", "nemotron-base", "nemotron", "nemotron-think"]
 
 
 def test_chat_and_run_log(client):

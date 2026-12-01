@@ -19,7 +19,7 @@ found() {   # report a running server; warn if it's older than the code in the r
   wanted="$(grep -m1 '^version' "$REPO/pyproject.toml" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/' || true)"
   if [[ -n "$running" && -n "$wanted" && "$running" != "$wanted" ]]; then
     echo "WARNING: the running server is smol-lab $running but the repo is $wanted. Restart it to get" \
-         "newer features (e.g. /api/score): stop that server (Ctrl+C where it runs) and rerun this script." >&2
+         "newer features (e.g. the training-stage models): stop that server (Ctrl+C where it runs) and rerun this script." >&2
   fi
   echo "$url"; exit 0
 }
