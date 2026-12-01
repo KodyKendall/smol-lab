@@ -213,6 +213,10 @@ document.addEventListener("click", (e) => {
 });
 
 function tokenAltHtml(tok) {
+  if (tok.forced) return `<div class="small muted">Token <b class="mono">${esc(visible(tok.text)) || "∅"}</b> (id ${tok.id}) was
+    <b>not generated</b>: the calculator tool inserted it. nanochat's engine evaluates the expression between
+    <span class="mono">&lt;|python_start|&gt;</span> and <span class="mono">&lt;|python_end|&gt;</span> and forces the result in,
+    wrapped in <span class="mono">&lt;|output_start|&gt;…&lt;|output_end|&gt;</span>. The model then carries on from there.</div>`;
   const rows = tok.top.map(([id, lp, text]) => ({ id, text, p: Math.exp(lp) }));
   if (!rows.some((r) => r.id === tok.id)) rows.push({ id: tok.id, text: tok.text, p: Math.exp(tok.logprob) });
   return `<div class="small muted" style="margin-bottom:6px">Chosen token <b class="mono">${esc(visible(tok.text)) || "∅"}</b>

@@ -370,27 +370,60 @@ class MLXEngine(TokenizerMixin):
         t_first = t_last = None
         gen_ids: list[int] = []
         ok = True
+        # nanochat chat models call a calculator mid-answer; the engine runs it and forces
+        # the result into the sequence (see nanochat_tools.py).
+        tool = None
+        if self.spec.family.startswith("nanochat") and self.spec.chat_template:
+            from .nanochat_tools import Calculator
+            tool = Calculator(self)
         try:
-            for tok_id, logprobs in generate_step(mx.array(feed), self.model,
-                                                  max_tokens=max_tokens, sampler=sampler,
-                                                  prompt_cache=self.cache):
-                tok_id = int(tok_id)
-                t_last = time.perf_counter()
-                if t_first is None:
-                    t_first = t_last
-                lp = logprobs.reshape(-1)
-                if _capture is not None:
-                    _capture["lp"] = lp
-                top = []
-                if top_logprobs > 0:
-                    k = min(top_logprobs, lp.shape[0])
-                    idx = mx.argpartition(-lp, kth=k - 1)[:k]
-                    top = sorted(zip(idx.tolist(), lp[idx].tolist()), key=lambda p: -p[1])
-                gen_ids.append(tok_id)
-                eos = tok_id in self.eos_ids
-                yield {"id": tok_id, "logprob": lp[tok_id].item(), "top": top, "eos": eos}
-                if eos:
+            while True:
+                forced = None
+                steps = generate_step(mx.array(feed), self.model, max_tokens=max_tokens - len(gen_ids),
+                                      sampler=sampler, prompt_cache=self.cache)
+                try:
+                    for tok_id, logprobs in steps:
+                        tok_id = int(tok_id)
+                        t_last = time.perf_counter()
+                        if t_first is None:
+                            t_first = t_last
+                        lp = logprobs.reshape(-1)
+                        if _capture is not None:
+                            _capture["lp"] = lp
+                        top = []
+                        if top_logprobs > 0:
+                            k = min(top_logprobs, lp.shape[0])
+                            idx = mx.argpartition(-lp, kth=k - 1)[:k]
+                            top = sorted(zip(idx.tolist(), lp[idx].tolist()), key=lambda p: -p[1])
+                        gen_ids.append(tok_id)
+                        eos = tok_id in self.eos_ids
+                        yield {"id": tok_id, "logprob": lp[tok_id].item(), "top": top, "eos": eos}
+                        if eos:
+                            break
+                        forced = tool(tok_id) if tool else None
+                        if forced:
+                            break
+                finally:
+                    steps.close()
+                if not forced:
                     break
+                # Generation is pipelined, so the cache may already hold the last token or not:
+                # note exactly what it holds, then feed the forced tokens on top of it.
+                fed = prompt_ids + gen_ids
+                off = self._offset()
+                if off is None or off > len(fed):
+                    from mlx_lm.models.cache import make_prompt_cache
+                    self.cache, self.cached = make_prompt_cache(self.model), []
+                else:
+                    self.cached = fed[:off]
+                for f in forced:
+                    if len(gen_ids) >= max_tokens:
+                        break
+                    gen_ids.append(f)
+                    yield {"id": f, "logprob": 0.0, "top": [], "eos": False, "forced": True}
+                if len(gen_ids) >= max_tokens:
+                    break
+                feed, _ = self._sync_cache(prompt_ids + gen_ids)
         except GeneratorExit:
             raise
         except BaseException:

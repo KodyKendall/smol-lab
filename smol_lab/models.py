@@ -202,7 +202,9 @@ def _nanochat_specs(root: str = NANOCHAT_DIR) -> list[ModelSpec]:
                             "trained on GSM8K grade-school math with nanochat's simplified GRPO (close to "
                             "REINFORCE). It samples answers, and the ones with the right final number are "
                             "rewarded. Expect better arithmetic word problems, and possibly worse everything else. ")
-                desc += "No reasoning mode; tools are not wired up (its python calculator needs nanochat's engine)."
+                desc += ("No reasoning mode. Its calculator works like in nanochat: when it writes "
+                         "<|python_start|>48/2<|python_end|>, smol-lab evaluates the expression and inserts "
+                         "<|output_start|>24.0<|output_end|> for it to continue from.")
                 specs_post.append(ModelSpec(
                     id=f"{run}-{phase}" if final else f"{run}-{phase}-step{step}",
                     repo=path,
