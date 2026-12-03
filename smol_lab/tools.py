@@ -185,7 +185,35 @@ def wikipedia_search(query: str, k: int = 3) -> dict:
 
 # --------------------------------------------------------------------------- web search (Tavily)
 # Optional: only offered to the model when TAVILY_API_KEY is set (free keys at tavily.com).
-# Queries are sent to Tavily's servers.
+# Queries are sent to Tavily's servers. Put the key in ~/.smol-lab/.env (kept outside the
+# repo, which is public) or the repo's .env (git-ignored), as a line TAVILY_API_KEY=tvly-...
+ENV_FILES = [os.path.expanduser("~/.smol-lab/.env"),
+             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")]
+
+
+def load_env(paths=ENV_FILES) -> None:
+    """Read KEY=value lines into os.environ. Variables already set in the shell win."""
+    for path in paths:
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.removeprefix("export ").split("=", 1)
+            k, v = k.strip(), v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            if k and v:
+                os.environ.setdefault(k, v)
+
+
+load_env()
+
+
 def web_search(query: str, max_results: int = 5) -> dict:
     key = os.environ.get("TAVILY_API_KEY")
     if not key:

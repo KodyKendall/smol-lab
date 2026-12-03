@@ -158,7 +158,7 @@ uv run smol-lab-fetch sft apo       # or: midtrain
 | `POST /api/tokenize` | Tokens with ids and raw bytes |
 | `POST /api/score` | How surprised the model is by exact text: per-token log-probabilities, loss, perplexity (≤ 2,048 tokens) |
 | `GET /api/runs`, `GET /api/runs/{id}`, `DELETE /api/runs` | The run log |
-| `GET /api/tools`, `POST /api/tools/call` | Demo tools: `wikipedia_search` (live; splits comparisons like "X vs Y" into one search per topic) and `wikipedia_view_page` (read a page by section, in parts, or with `find=`), `calculator`, `get_weather` (fake data), and `web_search` (Tavily; only offered when `TAVILY_API_KEY` is set) |
+| `GET /api/tools`, `POST /api/tools/call` | Demo tools: `wikipedia_search` (live; splits comparisons like "X vs Y" into one search per topic) and `wikipedia_view_page` (read a page by section, in parts, or with `find=`), `calculator`, `get_weather` (fake data), and `web_search` (Tavily; only offered when `TAVILY_API_KEY` is set, in the shell or as a `TAVILY_API_KEY=tvly-...` line in `~/.smol-lab/.env`; restart the server after adding it) |
 
 Extra request fields (OpenAI clients pass these via `extra_body`):
 
