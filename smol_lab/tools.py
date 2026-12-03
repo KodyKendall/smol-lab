@@ -223,28 +223,108 @@ def web_search(query: str, max_results: int = 5) -> dict:
         data=json.dumps({"query": query, "max_results": max(1, min(int(max_results or 5), 8)),
                          "search_depth": "basic", "include_answer": False}).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}", **_UA})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            data = json.load(r)
-    except urllib.error.HTTPError as e:
-        return {"error": f"Tavily returned HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"}
+    data = _tavily(req)
+    if "error" in data:
+        return data
     return {"results": [{"title": x.get("title"), "url": x.get("url"), "content": (x.get("content") or "")[:1200]}
                         for x in data.get("results", [])],
-            "note": "Snippets from web pages. Cite the url of any result you rely on."}
+            "note": ("Snippets from web pages. To read more of a page, call web_view_page with its url. "
+                     "Cite the url of any result you rely on.")}
+
+
+def _tavily(req) -> dict:
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        return {"error": f"Tavily returned HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"}
+    except (urllib.error.URLError, TimeoutError) as e:
+        return {"error": f"could not reach Tavily: {e}"}
+
+
+_PAGES: dict[str, str] = {}      # url -> page text, so reading part 2, 3... doesn't fetch (and pay) again
+
+
+def _fetch_page(url: str) -> str | dict:
+    if url in _PAGES:
+        return _PAGES[url]
+    key = os.environ.get("TAVILY_API_KEY")
+    if not key:
+        return {"error": "web_view_page is not configured: set TAVILY_API_KEY and restart smol-lab."}
+    data = _tavily(urllib.request.Request(
+        "https://api.tavily.com/extract", method="POST",
+        data=json.dumps({"urls": [url], "extract_depth": "basic", "format": "markdown"}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}", **_UA}))
+    if "error" in data:
+        return data
+    hit = next((x for x in data.get("results", []) if x.get("raw_content")), None)
+    if not hit:
+        why = next((x.get("error") for x in data.get("failed_results", []) if x.get("error")), "no text returned")
+        return {"error": f"Could not read {url}: {why}"}
+    text = re.sub(r"\n{3,}", "\n\n", hit["raw_content"]).strip()
+    if len(_PAGES) > 50:
+        _PAGES.pop(next(iter(_PAGES)))
+    _PAGES[url] = text
+    return text
+
+
+def web_view_page(url: str, part: int = 1, find: str | None = None) -> dict:
+    """Read a web page (via Tavily Extract) in parts, or just the paragraphs that mention `find`."""
+    url = (url or "").strip()
+    if not re.match(r"https?://", url):
+        return {"error": "url must start with http:// or https://, e.g. a url from web_search"}
+    text = _fetch_page(url)
+    if isinstance(text, dict):
+        return text
+    if find and find.strip():
+        words = [w for w in re.findall(r"\w+", find.lower()) if len(w) > 2] or [find.lower()]
+        paras = [p.strip() for p in re.split(r"\n\s*\n|\n(?=#)", text) if p.strip()]
+        hits = sorted(((sum(w in p.lower() for w in words), i, p) for i, p in enumerate(paras)),
+                      key=lambda h: (-h[0], h[1]))
+        out, used = [], 0
+        for score, _, p in hits:
+            if not score or used + len(p) > _PAGE_CHARS:
+                break
+            out.append(p)
+            used += len(p)
+        return {"url": url, "find": find, "matches": out or "No paragraph mentions that."}
+    chunks = [text[k:k + _PAGE_CHARS] for k in range(0, len(text), _PAGE_CHARS)] or [""]
+    n = min(max(int(part or 1), 1), len(chunks))
+    out = {"url": url, "part": f"{n} of {len(chunks)}", "text": chunks[n - 1]}
+    if n == 1:
+        heads = re.findall(r"^#{1,3}\s+(.+)$", text, re.M)
+        if heads:
+            out["headings"] = heads[:30]
+    if n < len(chunks):
+        out["note"] = (f"Text continues. Call again with part={n + 1} to read more, "
+                       "or with find=<key words> to get just the paragraphs that mention them.")
+    return out
 
 
 WEB_SEARCH_TOOL = {"type": "function", "function": {
     "name": "web_search",
     "description": ("Search the web and return the most relevant pages with a text snippet from each. "
-                    "Use for recent events, opinions, essays, companies and anything Wikipedia may not cover."),
+                    "Use for recent events, opinions, essays, companies and anything Wikipedia may not cover. "
+                    "To read a page in full, call web_view_page with its url."),
     "parameters": {"type": "object", "properties": {
         "query": {"type": "string", "description": "Search query, written like you would type into a search engine"},
         "max_results": {"type": "integer", "description": "Optional: number of results, 1-8 (default 5)"}},
         "required": ["query"]}}}
 
+WEB_VIEW_TOOL = {"type": "function", "function": {
+    "name": "web_view_page",
+    "description": ("Read a web page's text, e.g. one found with web_search. Long pages come in parts: "
+                    "pass part=2, 3, ... to keep reading. With find, returns just the paragraphs that "
+                    "mention those words."),
+    "parameters": {"type": "object", "properties": {
+        "url": {"type": "string", "description": "The page's full url, e.g. from web_search"},
+        "part": {"type": "integer", "description": "Optional: which part of a long page to read (default 1)"},
+        "find": {"type": "string", "description": "Optional: words to look for; returns only the paragraphs that mention them"}},
+        "required": ["url"]}}}
+
 
 def available_tools() -> list[dict]:
-    return TOOLS + ([WEB_SEARCH_TOOL] if os.environ.get("TAVILY_API_KEY") else [])
+    return TOOLS + ([WEB_SEARCH_TOOL, WEB_VIEW_TOOL] if os.environ.get("TAVILY_API_KEY") else [])
 
 
 _HEADING = re.compile(r"^(={2,6})\s*(.*?)\s*\1\s*$", re.M)
@@ -358,7 +438,7 @@ def get_weather(city: str, unit: str = "celsius") -> dict:
             "note": "demo data, not real weather"}
 
 
-IMPLS = {"wikipedia_search": wikipedia_search, "web_search": web_search, "wikipedia_view_page": wikipedia_view_page, "calculator": calculator, "get_weather": get_weather}
+IMPLS = {"wikipedia_search": wikipedia_search, "web_search": web_search, "web_view_page": web_view_page, "wikipedia_view_page": wikipedia_view_page, "calculator": calculator, "get_weather": get_weather}
 
 
 def call_tool(name: str, arguments) -> dict:
